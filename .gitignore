@@ -1,9 +1,8 @@
 target/
-*.class
-*.jar
-*.log
+.git/
+.env
+docs/
+*.md
 .idea/
-*.iml
 .vscode/
-.DS_Store
 .env
