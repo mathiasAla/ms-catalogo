@@ -100,4 +100,4 @@ una `Categoria` (`@ManyToOne`, clave foránea `categoria_id`).
 
 ## Control de versiones
 Ramas: `main` (versión estable), `develop` (integración) y `feature/*`
-(cada funcionalidad), integradas mediante Pull Request.
+(cada funcionalidad), integradas mediante un Pull Request..
