@@ -1,0 +1,118 @@
+name: CI/CD ms-catalogo
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+env:
+  SERVICIO: ms-catalogo
+  IMAGEN: mathiasbaltazar/ms-catalogo
+  PUERTO: "8082"
+  RUTA: /api/libros
+
+jobs:
+  build-test:
+    name: Build y test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Compilar
+        run: mvn -B compile
+      - name: Pruebas unitarias
+        run: mvn -B test
+      - name: Empaquetar
+        run: mvn -B package -DskipTests
+
+  publish-image:
+    name: Publicar imagen en Docker Hub
+    needs: build-test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Calcular etiqueta
+        id: vars
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGEN }}:${{ steps.vars.outputs.tag }}
+            ${{ env.IMAGEN }}:latest
+
+  provision-cloud:
+    name: Provisionar servicios cloud
+    needs: publish-image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configurar SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
+      - name: Crear base de datos y cola SQS
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          ssh -i ~/.ssh/deploy_key ubuntu@"$HOST" 'bash -s' <<'EOF'
+          set -euo pipefail
+          echo "== Base de datos =="
+          CID=$(sudo docker ps -q -f name=educa_mysql | head -n1)
+          sudo docker exec -i "$CID" sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "CREATE DATABASE IF NOT EXISTS db_catalogo CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"'
+          echo "== Cola SQS =="
+          if ! command -v aws >/dev/null 2>&1; then sudo snap install aws-cli --classic; fi
+          aws sqs create-queue --queue-name educa-prestamos-avisos --region us-east-1
+          EOF
+
+  deploy:
+    name: Desplegar en Swarm
+    needs: [publish-image, provision-cloud]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configurar SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
+      - name: Actualizar servicio y verificar
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+          TAG: ${{ needs.publish-image.outputs.tag }}
+        run: |
+          ssh -i ~/.ssh/deploy_key ubuntu@"$HOST" "IMAGEN='$IMAGEN' TAG='$TAG' SERVICIO='$SERVICIO' PUERTO='$PUERTO' RUTA='$RUTA' bash -s" <<'EOF'
+          set -euo pipefail
+          echo "Desplegando ${IMAGEN}:${TAG}"
+          sudo docker service update --image "${IMAGEN}:${TAG}" "educa_${SERVICIO}"
+          echo "== Verificacion =="
+          sudo docker service ps "educa_${SERVICIO}" --filter desired-state=running
+          for i in $(seq 1 12); do
+            if curl -fsS "http://localhost:${PUERTO}${RUTA}" > /dev/null; then
+              echo "${SERVICIO} responde correctamente"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "${SERVICIO} no respondio tras el despliegue"
+          exit 1
+          EOF
